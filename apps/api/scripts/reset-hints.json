@@ -38,5 +38,10 @@
         "type": "confirm_data_loss",
         "kind": "table",
         "entity": ["public", "credit_reservations"]
+    },
+    {
+        "type": "confirm_data_loss",
+        "kind": "table",
+        "entity": ["public", "verification_jobs"]
     }
 ]
