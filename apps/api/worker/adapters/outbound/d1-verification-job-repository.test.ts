@@ -46,6 +46,24 @@ describe(D1VerificationJobRepository.name, () => {
         await platform?.dispose()
     })
 
+    it('rejects a database insert without a job ID', async () => {
+        await assert.rejects(
+            () =>
+                database.run(sql`
+                    -- noinspection SqlInsertValues
+                    insert into verification_jobs (user_id, status, total_count)
+                    values (${userId}, 'pending', 3)
+                `),
+            (error: unknown) => {
+                assert.ok(error instanceof Error)
+                assert.ok(error.cause instanceof Error)
+                assert.match(error.cause.message, /not null constraint failed: verification_jobs\.id/i)
+
+                return true
+            },
+        )
+    })
+
     describe('create', () => {
         const inputObjectKey = `verification-inputs/${userId}.csv`
 
@@ -88,6 +106,29 @@ describe(D1VerificationJobRepository.name, () => {
             assert.equal(createdJob.inputObjectKey, null)
         })
 
+        it('persists two jobs for one user at both valid total count boundaries', async () => {
+            const emptyJobId = randomUUID()
+            const largestJobId = randomUUID()
+            const repository = new D1VerificationJobRepository(database)
+            const reader = new D1VerificationJobRepository(database)
+
+            const emptyJob = await repository.create({ id: emptyJobId, userId, totalCount: 0 })
+            const largestJob = await repository.create({
+                id: largestJobId,
+                userId,
+                totalCount: Number.MAX_SAFE_INTEGER,
+                inputObjectKey,
+            })
+
+            const storedEmptyJob = await reader.getById({ jobId: emptyJobId, userId })
+            const storedLargestJob = await reader.getById({ jobId: largestJobId, userId })
+
+            assert.equal(emptyJob.totalCount, 0)
+            assert.equal(largestJob.totalCount, Number.MAX_SAFE_INTEGER)
+            assert.deepEqual(storedEmptyJob, emptyJob)
+            assert.deepEqual(storedLargestJob, largestJob)
+        })
+
         it('rejects invalid total counts without creating jobs', async () => {
             const repository = new D1VerificationJobRepository(database)
             const invalidTotalCounts = [
@@ -104,7 +145,8 @@ describe(D1VerificationJobRepository.name, () => {
 
                 await assert.rejects(
                     () => repository.create({ id: jobId, userId, totalCount, inputObjectKey }),
-                    `Expected totalCount ${totalCount} to be rejected`,
+                    { message: 'Invalid total count' },
+                    `Expected a validation error for totalCount ${totalCount}`,
                 )
             }
 
