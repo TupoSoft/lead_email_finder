@@ -7,6 +7,23 @@ import { VerificationJob, VerificationJobStatus } from '@/domain/entities/verifi
 import { Database } from '@/database/connection.ts'
 import { sql } from 'drizzle-orm'
 import { DatabaseOperationError } from '@/database/database-operation-error.ts'
+import { z } from 'zod'
+
+const nonBlankId = z.string().refine(arg => arg.trim().length > 0, {
+    error: 'ID must be nonblank',
+})
+
+const createInputSchema = z.object({
+    id: nonBlankId,
+    userId: nonBlankId,
+    totalCount: z.int().nonnegative(),
+    inputObjectKey: z.string().optional(),
+})
+
+const getByIdSchema = z.object({
+    jobId: nonBlankId,
+    userId: nonBlankId,
+})
 
 export interface VerificationJobRow {
     id: string
@@ -38,11 +55,9 @@ export class D1VerificationJobRepository implements VerificationJobRepository {
     }
 
     async create(input: CreateVerificationJobInput): Promise<VerificationJob> {
-        if (!Number.isSafeInteger(input.totalCount) || input.totalCount < 0) {
-            throw new Error('The totalCount must be a nonnegative safe integer')
-        }
+        const parsedInput = createInputSchema.parse(input)
 
-        const verificationJobRow = await this.insertVerificationJob(input)
+        const verificationJobRow = await this.insertVerificationJob(parsedInput)
 
         if (verificationJobRow === undefined) {
             throw new Error('Failed to create verification job')
@@ -69,11 +84,21 @@ export class D1VerificationJobRepository implements VerificationJobRepository {
         }
     }
 
-    async getById({ jobId, userId }: GetVerificationJobInput): Promise<VerificationJob | null> {
-        const verificationJobRow = await this.database.get<VerificationJobRow>(
-            sql`select * from verification_jobs where id = ${jobId} and user_id = ${userId}`,
-        )
+    async getById(input: GetVerificationJobInput): Promise<VerificationJob | null> {
+        const parsedInput = getByIdSchema.parse(input)
+
+        const verificationJobRow = await this.getVerificationJob(parsedInput)
 
         return verificationJobRow ? D1VerificationJobRepository.toVerificationJob(verificationJobRow) : null
+    }
+
+    private async getVerificationJob(input: GetVerificationJobInput): Promise<VerificationJobRow | undefined> {
+        try {
+            return await this.database.get<VerificationJobRow>(
+                sql`select * from verification_jobs where id = ${input.jobId} and user_id = ${input.userId}`,
+            )
+        } catch (cause: unknown) {
+            throw new DatabaseOperationError('verification_job.read', cause)
+        }
     }
 }

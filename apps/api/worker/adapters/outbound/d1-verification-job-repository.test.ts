@@ -4,8 +4,20 @@ import { resolve } from 'node:path'
 import { sql } from 'drizzle-orm'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, it, vi } from 'vitest'
 import { getPlatformProxy, type PlatformProxy } from 'wrangler'
+import { ZodError } from 'zod'
 import { D1VerificationJobRepository } from '@/adapters/outbound/d1-verification-job-repository.ts'
 import { createDatabase, type Database } from '@/database/connection.ts'
+import { DatabaseOperationError } from '@/database/database-operation-error.ts'
+
+function assertZodIssue(error: unknown, field: string): true {
+    assert.ok(error instanceof ZodError)
+    assert.ok(
+        error.issues.some(issue => issue.path.length === 1 && issue.path[0] === field),
+        `Expected a validation issue on ${field}`,
+    )
+
+    return true
+}
 
 describe(D1VerificationJobRepository.name, () => {
     const userId = randomUUID()
@@ -127,7 +139,7 @@ describe(D1VerificationJobRepository.name, () => {
 
                 await assert.rejects(
                     () => repository.create({ id: jobId, userId, totalCount, inputObjectKey }),
-                    { message: 'Invalid total count' },
+                    (error: unknown) => assertZodIssue(error, 'totalCount'),
                     `Expected a validation error for totalCount ${totalCount}`,
                 )
             }
@@ -135,6 +147,64 @@ describe(D1VerificationJobRepository.name, () => {
             const storedJobs = await database.all(sql`select id from verification_jobs where user_id = ${userId}`)
 
             assert.deepEqual(storedJobs, [])
+        })
+
+        it('rejects an empty job ID', async () => {
+            const jobId = ''
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.create({ id: jobId, userId, totalCount: 3 }),
+                (error: unknown) => assertZodIssue(error, 'id'),
+            )
+
+            const storedJobs = await database.all(sql`select id from verification_jobs where user_id = ${userId}`)
+
+            assert.deepEqual(storedJobs, [])
+        })
+
+        it('rejects a whitespace-only job ID', async () => {
+            const jobId = ' \t\n '
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.create({ id: jobId, userId, totalCount: 3 }),
+                (error: unknown) => assertZodIssue(error, 'id'),
+            )
+
+            const storedJobs = await database.all(sql`select id from verification_jobs where user_id = ${userId}`)
+
+            assert.deepEqual(storedJobs, [])
+        })
+
+        it('rejects an empty user ID', async () => {
+            const jobId = randomUUID()
+            const invalidUserId = ''
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.create({ id: jobId, userId: invalidUserId, totalCount: 3 }),
+                (error: unknown) => assertZodIssue(error, 'userId'),
+            )
+
+            const storedJob = await database.get(sql`select id from verification_jobs where id = ${jobId}`)
+
+            assert.equal(storedJob, undefined)
+        })
+
+        it('rejects a whitespace-only user ID', async () => {
+            const jobId = randomUUID()
+            const invalidUserId = ' \t\n '
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.create({ id: jobId, userId: invalidUserId, totalCount: 3 }),
+                (error: unknown) => assertZodIssue(error, 'userId'),
+            )
+
+            const storedJob = await database.get(sql`select id from verification_jobs where id = ${jobId}`)
+
+            assert.equal(storedJob, undefined)
         })
 
         it('rejects a job for a nonexistent user', async () => {
@@ -250,6 +320,48 @@ describe(D1VerificationJobRepository.name, () => {
             assert.deepEqual(storedJob.updatedAt, updatedAt)
         })
 
+        it('rejects an empty job ID', async () => {
+            const jobId = ''
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.getById({ jobId, userId }),
+                (error: unknown) => assertZodIssue(error, 'jobId'),
+            )
+        })
+
+        it('rejects a whitespace-only job ID', async () => {
+            const jobId = ' \t\n '
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.getById({ jobId, userId }),
+                (error: unknown) => assertZodIssue(error, 'jobId'),
+            )
+        })
+
+        it('rejects an empty user ID', async () => {
+            const jobId = randomUUID()
+            const invalidUserId = ''
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.getById({ jobId, userId: invalidUserId }),
+                (error: unknown) => assertZodIssue(error, 'userId'),
+            )
+        })
+
+        it('rejects a whitespace-only user ID', async () => {
+            const jobId = randomUUID()
+            const invalidUserId = ' \t\n '
+            const repository = new D1VerificationJobRepository(database)
+
+            await assert.rejects(
+                () => repository.getById({ jobId, userId: invalidUserId }),
+                (error: unknown) => assertZodIssue(error, 'userId'),
+            )
+        })
+
         it('propagates database failures', async () => {
             const jobId = randomUUID()
             const repository = new D1VerificationJobRepository(database)
@@ -265,10 +377,7 @@ describe(D1VerificationJobRepository.name, () => {
             })
 
             try {
-                await assert.rejects(
-                    () => repository.getById({ jobId, userId }),
-                    (error: unknown) => error === databaseError,
-                )
+                await assert.rejects(() => repository.getById({ jobId, userId }), DatabaseOperationError)
             } finally {
                 read.mockRestore()
             }
