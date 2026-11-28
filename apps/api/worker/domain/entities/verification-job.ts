@@ -1,4 +1,6 @@
-export type VerificationJobStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+export const VERIFICATION_JOB_STATUSES = ['pending', 'queued', 'running', 'completed', 'failed', 'canceled'] as const
+
+export type VerificationJobStatus = (typeof VERIFICATION_JOB_STATUSES)[number]
 
 export interface VerificationJob {
     id: string

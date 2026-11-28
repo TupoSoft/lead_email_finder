@@ -46,24 +46,6 @@ describe(D1VerificationJobRepository.name, () => {
         await platform?.dispose()
     })
 
-    it('rejects a database insert without a job ID', async () => {
-        await assert.rejects(
-            () =>
-                database.run(sql`
-                    -- noinspection SqlInsertValues
-                    insert into verification_jobs (user_id, status, total_count)
-                    values (${userId}, 'pending', 3)
-                `),
-            (error: unknown) => {
-                assert.ok(error instanceof Error)
-                assert.ok(error.cause instanceof Error)
-                assert.match(error.cause.message, /not null constraint failed: verification_jobs\.id/i)
-
-                return true
-            },
-        )
-    })
-
     describe('create', () => {
         const inputObjectKey = `verification-inputs/${userId}.csv`
 

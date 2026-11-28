@@ -24,6 +24,9 @@ if (databasePath === undefined || databases.length !== 1) {
 // noinspection JSUnusedGlobalSymbols
 export default defineConfig({
     dialect: 'sqlite',
-    schema: process.env.DRIZZLE_D1_RESET_SCHEMA === '1' ? './scripts/empty-schema.ts' : './worker/database/schema',
+    schema:
+        process.env.DRIZZLE_D1_RESET_SCHEMA === '1'
+            ? './scripts/empty-schema.ts'
+            : './worker/database/schema/!(*.test).ts',
     dbCredentials: { url: pathToFileURL(databasePath).href },
 })
