@@ -49,17 +49,16 @@ function selectAdmissionState({
 }: AdmitVerificationJobInput): SQL<AdmissionStateRow> {
     // language=SQLite
     return sql<AdmissionStateRow>`
-                select ${availableCredits(userId)} <
-                       ${totalCount} as insufficient_funds,
-                       k.request_hash,
-                       j.*
-                from (select 1) as one
-                         left join idempotency_keys as k
-                                   on k.user_id = ${userId}
-                                       and k.scope = ${IDEMPOTENCY_SCOPE}
-                                       and k.key = ${idempotencyKey}
-                         left join verification_jobs as j
-                                   on j.user_id = k.user_id and j.id = k.resource_id`
+        select ${availableCredits(userId)} < ${totalCount} as insufficient_funds,
+               k.request_hash,
+               j.*
+        from (select 1) as one
+                 left join idempotency_keys as k
+                           on k.user_id = ${userId}
+                               and k.scope = ${IDEMPOTENCY_SCOPE}
+                               and k.key = ${idempotencyKey}
+                 left join verification_jobs as j
+                           on j.user_id = k.user_id and j.id = k.resource_id`
 }
 
 function reserveCredits({
@@ -70,16 +69,16 @@ function reserveCredits({
 }: AdmitVerificationJobInput): SQL<CreditReservationRow> {
     // language=SQLite
     return sql<CreditReservationRow>`
-                insert into credit_reservations (user_id, operation_id, amount, state)
-                select ${userId}, ${id}, ${totalCount}, 'reserved'
-                where ${availableCredits(userId)} >= ${totalCount}
-                  and not exists (select 1
-                                  from idempotency_keys
-                                  where user_id = ${userId}
-                                    and scope = ${IDEMPOTENCY_SCOPE}
-                                    and key = ${idempotencyKey})
-                on conflict (user_id, operation_id) do nothing
-                returning *`
+        insert into credit_reservations (user_id, operation_id, amount, state)
+        select ${userId}, ${id}, ${totalCount}, 'reserved'
+        where ${availableCredits(userId)} >= ${totalCount}
+          and not exists (select 1
+                          from idempotency_keys
+                          where user_id = ${userId}
+                            and scope = ${IDEMPOTENCY_SCOPE}
+                            and key = ${idempotencyKey})
+        on conflict (user_id, operation_id) do nothing
+        returning *`
 }
 
 function insertVerificationJobIfReserved({
@@ -90,10 +89,10 @@ function insertVerificationJobIfReserved({
 }: AdmitVerificationJobInput): SQL<VerificationJobRow> {
     // language=SQLite
     return sql<VerificationJobRow>`
-                insert into verification_jobs (id, user_id, status, input_object_key, total_count)
-                select ${id}, ${userId}, 'pending', ${inputObjectKey ?? null}, ${totalCount}
-                where changes() = true
-                returning *`
+        insert into verification_jobs (id, user_id, status, input_object_key, total_count)
+        select ${id}, ${userId}, 'pending', ${inputObjectKey ?? null}, ${totalCount}
+        where changes() > 0
+        returning *`
 }
 
 function insertIdempotencyKeyIfJobInserted({
@@ -104,10 +103,10 @@ function insertIdempotencyKeyIfJobInserted({
 }: AdmitVerificationJobInput): SQL<IdempotencyKeyRow> {
     // language=SQLite
     return sql<IdempotencyKeyRow>`
-                insert into idempotency_keys (user_id, scope, key, request_hash, resource_id)
-                select ${userId}, ${IDEMPOTENCY_SCOPE}, ${idempotencyKey}, ${requestHash}, ${id}
-                where changes() = true
-                returning *`
+        insert into idempotency_keys (user_id, scope, key, request_hash, resource_id)
+        select ${userId}, ${IDEMPOTENCY_SCOPE}, ${idempotencyKey}, ${requestHash}, ${id}
+        where changes() > 0
+        returning *`
 }
 
 function resolveRejectedAdmission(

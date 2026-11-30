@@ -3,6 +3,6 @@ export interface CreditReservationRow {
     operation_id: string
     amount: number
     state: 'reserved' | 'captured' | 'released'
-    createdAt: string
-    updatedAt: string
+    created_at: string
+    updated_at: string
 }
