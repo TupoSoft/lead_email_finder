@@ -4,7 +4,7 @@ import {
     VerificationJobAdmissionRepository,
 } from '@/application/ports/verification-job-admission-repository.ts'
 import { Database } from '@/database/connection.ts'
-import { sql } from 'drizzle-orm'
+import { SQL, sql } from 'drizzle-orm'
 import { toVerificationJob, VerificationJobRow } from '@/adapters/outbound/verification-job-row.ts'
 import { CreditReservationRow } from '@/adapters/outbound/credit-reservation-row.ts'
 import { IdempotencyKeyRow } from '@/adapters/outbound/idempotency-key-row.ts'
@@ -30,35 +30,26 @@ type AdmissionStateRow = { insufficient_funds: number } & (
 
 const IDEMPOTENCY_SCOPE = 'verification_job.create'
 
-export class D1VerificationJobAdmissionRepository implements VerificationJobAdmissionRepository {
-    constructor(private readonly database: Database) {}
+function availableCredits(userId: string): SQL<number> {
+    // language=SQLite
+    return sql<number>`(
+    select coalesce(sum(delta), 0)
+    from credit_ledger
+    where user_id = ${userId}) -
+        (select coalesce(sum(amount), 0)
+        from credit_reservations
+        where user_id = ${userId}
+      and state = 'reserved')`
+}
 
-    async admit(input: AdmitVerificationJobInput): Promise<JobAdmissionResult> {
-        const { id, userId, totalCount, idempotencyKey, inputObjectKey, requestHash } = admitInputSchema.parse(input)
-
-        const [
-            {
-                results: [existing],
-            },
-            {
-                results: [creditReservationRow],
-            },
-            {
-                results: [verificationJobRow],
-            },
-            {
-                results: [idempotencyKeyRow],
-            },
-        ] = await this.database.batchSql([
-            // language=SQLite
-            sql<AdmissionStateRow>`
-                select (select coalesce(sum(delta), 0)
-                        from credit_ledger
-                        where user_id = ${userId}) -
-                       (select coalesce(sum(amount), 0)
-                        from credit_reservations
-                        where user_id = ${userId}
-                          and state = 'reserved') <
+function selectAdmissionState({
+    userId,
+    totalCount,
+    idempotencyKey,
+}: AdmitVerificationJobInput): SQL<AdmissionStateRow> {
+    // language=SQLite
+    return sql<AdmissionStateRow>`
+                select ${availableCredits(userId)} <
                        ${totalCount} as insufficient_funds,
                        k.request_hash,
                        j.*
@@ -68,66 +59,107 @@ export class D1VerificationJobAdmissionRepository implements VerificationJobAdmi
                                        and k.scope = ${IDEMPOTENCY_SCOPE}
                                        and k.key = ${idempotencyKey}
                          left join verification_jobs as j
-                                   on j.user_id = k.user_id and j.id = k.resource_id`,
-            // language=SQLite
-            sql<CreditReservationRow>`
-                with ledger as (select coalesce(sum(delta), 0) as delta
-                                from credit_ledger
-                                where user_id = ${userId}),
-                     reservations as (select coalesce(sum(amount), 0) as reserved
-                                      from credit_reservations
-                                      where user_id = ${userId}
-                                        and state = 'reserved')
-                insert
-                into credit_reservations (user_id, operation_id, amount, state)
+                                   on j.user_id = k.user_id and j.id = k.resource_id`
+}
+
+function reserveCredits({
+    id,
+    userId,
+    totalCount,
+    idempotencyKey,
+}: AdmitVerificationJobInput): SQL<CreditReservationRow> {
+    // language=SQLite
+    return sql<CreditReservationRow>`
+                insert into credit_reservations (user_id, operation_id, amount, state)
                 select ${userId}, ${id}, ${totalCount}, 'reserved'
-                from ledger
-                         cross join reservations
-                where ledger.delta - reservations.reserved >= ${totalCount}
+                where ${availableCredits(userId)} >= ${totalCount}
                   and not exists (select 1
                                   from idempotency_keys
                                   where user_id = ${userId}
                                     and scope = ${IDEMPOTENCY_SCOPE}
                                     and key = ${idempotencyKey})
                 on conflict (user_id, operation_id) do nothing
-                returning *`,
-            // language=SQLite
-            sql<VerificationJobRow>`
+                returning *`
+}
+
+function insertVerificationJobIfReserved({
+    id,
+    userId,
+    inputObjectKey,
+    totalCount,
+}: AdmitVerificationJobInput): SQL<VerificationJobRow> {
+    // language=SQLite
+    return sql<VerificationJobRow>`
                 insert into verification_jobs (id, user_id, status, input_object_key, total_count)
                 select ${id}, ${userId}, 'pending', ${inputObjectKey ?? null}, ${totalCount}
                 where changes() = true
-                returning *`,
-            // language=SQLite
-            sql<IdempotencyKeyRow>`
+                returning *`
+}
+
+function insertIdempotencyKeyIfJobInserted({
+    id,
+    userId,
+    idempotencyKey,
+    requestHash,
+}: AdmitVerificationJobInput): SQL<IdempotencyKeyRow> {
+    // language=SQLite
+    return sql<IdempotencyKeyRow>`
                 insert into idempotency_keys (user_id, scope, key, request_hash, resource_id)
                 select ${userId}, ${IDEMPOTENCY_SCOPE}, ${idempotencyKey}, ${requestHash}, ${id}
                 where changes() = true
-                returning *`,
+                returning *`
+}
+
+function resolveRejectedAdmission(
+    state: AdmissionStateRow,
+    { requestHash, totalCount, inputObjectKey }: AdmitVerificationJobInput,
+): JobAdmissionResult {
+    if (state.request_hash === null) {
+        return state.insufficient_funds ? { kind: 'insufficient-funds' } : { kind: 'conflict' }
+    }
+
+    if (
+        state.request_hash !== requestHash ||
+        state.total_count !== totalCount ||
+        state.input_object_key !== (inputObjectKey ?? null)
+    ) {
+        return { kind: 'conflict' }
+    }
+
+    return { kind: 'replay', job: toVerificationJob(state) }
+}
+
+export class D1VerificationJobAdmissionRepository implements VerificationJobAdmissionRepository {
+    constructor(private readonly database: Database) {}
+
+    async admit(input: AdmitVerificationJobInput): Promise<JobAdmissionResult> {
+        const parsedInput = admitInputSchema.parse(input)
+
+        const [
+            {
+                results: [state],
+            },
+            ,
+            {
+                results: [verificationJobRow],
+            },
+        ] = await this.database.batchSql([
+            selectAdmissionState(parsedInput),
+            reserveCredits(parsedInput),
+            insertVerificationJobIfReserved(parsedInput),
+            insertIdempotencyKeyIfJobInserted(parsedInput),
         ])
 
-        const admitted =
-            creditReservationRow !== undefined && verificationJobRow !== undefined && idempotencyKeyRow !== undefined
+        const admitted = verificationJobRow !== undefined
 
         if (admitted) {
             return { kind: 'admitted', job: toVerificationJob(verificationJobRow) }
         }
 
-        if (existing === undefined) {
+        if (state === undefined) {
             throw new Error('Admission state query returned no row')
         }
 
-        if (existing.request_hash === null) {
-            return existing.insufficient_funds ? { kind: 'insufficient-funds' } : { kind: 'conflict' }
-        }
-
-        if (
-            existing.request_hash !== requestHash ||
-            existing.total_count !== totalCount ||
-            existing.input_object_key !== (inputObjectKey ?? null)
-        ) {
-            return { kind: 'conflict' }
-        }
-
-        return { kind: 'replay', job: toVerificationJob(existing) }
+        return resolveRejectedAdmission(state, parsedInput)
     }
 }
