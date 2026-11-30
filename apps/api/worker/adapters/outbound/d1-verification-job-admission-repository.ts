@@ -52,13 +52,13 @@ function selectAdmissionState({
         select ${availableCredits(userId)} < ${totalCount} as insufficient_funds,
                k.request_hash,
                j.*
-        from (select 1) as one
+        from (select 1)
                  left join idempotency_keys as k
                            on k.user_id = ${userId}
                                and k.scope = ${IDEMPOTENCY_SCOPE}
                                and k.key = ${idempotencyKey}
                  left join verification_jobs as j
-                           on j.user_id = k.user_id and j.id = k.resource_id`
+                           on j.id = k.resource_id and j.user_id = k.user_id`
 }
 
 function reserveCredits({
