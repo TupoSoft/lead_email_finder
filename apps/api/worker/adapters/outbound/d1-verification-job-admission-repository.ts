@@ -9,15 +9,18 @@ import { toVerificationJob, VerificationJobRow } from '@/adapters/outbound/verif
 import { CreditReservationRow } from '@/adapters/outbound/credit-reservation-row.ts'
 import { IdempotencyKeyRow } from '@/adapters/outbound/idempotency-key-row.ts'
 import { z } from 'zod'
+import { randomUUID } from 'node:crypto'
 
 const nonBlankString = z.string().refine(arg => arg.trim().length > 0, {
     error: 'must be nonblank',
 })
 
+const MAX_INLINE_EMAILS = 1_000
+
 const admitInputSchema = z.object({
     id: nonBlankString,
     userId: nonBlankString,
-    totalCount: z.int().positive(),
+    emails: z.array(z.email()).min(1).max(MAX_INLINE_EMAILS),
     inputObjectKey: nonBlankString.optional(),
     idempotencyKey: nonBlankString,
     requestHash: nonBlankString,
@@ -42,14 +45,10 @@ function availableCredits(userId: string): SQL<number> {
       and state = 'reserved')`
 }
 
-function selectAdmissionState({
-    userId,
-    totalCount,
-    idempotencyKey,
-}: AdmitVerificationJobInput): SQL<AdmissionStateRow> {
+function selectAdmissionState({ userId, emails, idempotencyKey }: AdmitVerificationJobInput): SQL<AdmissionStateRow> {
     // language=SQLite
     return sql<AdmissionStateRow>`
-        select ${availableCredits(userId)} < ${totalCount} as insufficient_funds,
+        select ${availableCredits(userId)} < ${emails.length} as insufficient_funds,
                k.request_hash,
                j.*
         from (select 1)
@@ -61,17 +60,12 @@ function selectAdmissionState({
                            on j.id = k.resource_id and j.user_id = k.user_id`
 }
 
-function reserveCredits({
-    id,
-    userId,
-    totalCount,
-    idempotencyKey,
-}: AdmitVerificationJobInput): SQL<CreditReservationRow> {
+function reserveCredits({ id, userId, emails, idempotencyKey }: AdmitVerificationJobInput): SQL<CreditReservationRow> {
     // language=SQLite
     return sql<CreditReservationRow>`
         insert into credit_reservations (user_id, operation_id, amount, state)
-        select ${userId}, ${id}, ${totalCount}, 'reserved'
-        where ${availableCredits(userId)} >= ${totalCount}
+        select ${userId}, ${id}, ${emails.length}, 'reserved'
+        where ${availableCredits(userId)} >= ${emails.length}
           and not exists (select 1
                           from idempotency_keys
                           where user_id = ${userId}
@@ -85,14 +79,27 @@ function insertVerificationJobIfReserved({
     id,
     userId,
     inputObjectKey,
-    totalCount,
+    emails,
 }: AdmitVerificationJobInput): SQL<VerificationJobRow> {
     // language=SQLite
     return sql<VerificationJobRow>`
         insert into verification_jobs (id, user_id, status, input_object_key, total_count)
-        select ${id}, ${userId}, 'pending', ${inputObjectKey ?? null}, ${totalCount}
+        select ${id}, ${userId}, 'pending', ${inputObjectKey ?? null}, ${emails.length}
         where changes() > 0
         returning *`
+}
+
+function insertVerificationJobItemsIfJobCreated({ emails, id }: AdmitVerificationJobInput): SQL<void> {
+    const items = emails.map(email => ({
+        id: randomUUID(),
+        email,
+    }))
+
+    // language=SQLite
+    return sql`insert into verification_job_items (id, job_id, email)
+               select json_extract(value, '$.id'), ${id}, json_extract(value, '$.email')
+               from json_each(${JSON.stringify(items)})
+               where changes() > 0`
 }
 
 function insertIdempotencyKeyIfJobInserted({
@@ -111,7 +118,7 @@ function insertIdempotencyKeyIfJobInserted({
 
 function resolveRejectedAdmission(
     state: AdmissionStateRow,
-    { requestHash, totalCount, inputObjectKey }: AdmitVerificationJobInput,
+    { requestHash, emails, inputObjectKey }: AdmitVerificationJobInput,
 ): JobAdmissionResult {
     if (state.request_hash === null) {
         return state.insufficient_funds ? { kind: 'insufficient-funds' } : { kind: 'conflict' }
@@ -119,7 +126,7 @@ function resolveRejectedAdmission(
 
     if (
         state.request_hash !== requestHash ||
-        state.total_count !== totalCount ||
+        state.total_count !== emails.length ||
         state.input_object_key !== (inputObjectKey ?? null)
     ) {
         return { kind: 'conflict' }
@@ -146,6 +153,7 @@ export class D1VerificationJobAdmissionRepository implements VerificationJobAdmi
             selectAdmissionState(parsedInput),
             reserveCredits(parsedInput),
             insertVerificationJobIfReserved(parsedInput),
+            insertVerificationJobItemsIfJobCreated(parsedInput),
             insertIdempotencyKeyIfJobInserted(parsedInput),
         ])
 
