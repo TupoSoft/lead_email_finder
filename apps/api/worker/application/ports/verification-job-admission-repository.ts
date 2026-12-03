@@ -3,8 +3,8 @@ import { VerificationJob } from '@/domain/entities/verification-job.ts'
 export interface AdmitVerificationJobInput {
     id: string
     userId: string
-    totalCount: number
     requestHash: string
+    emails: string[]
     idempotencyKey: string
     inputObjectKey?: string
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { sql } from 'drizzle-orm'
+import { SQLiteDialect } from 'drizzle-orm/sqlite-core'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, it, vi } from 'vitest'
 import { getPlatformProxy, type PlatformProxy } from 'wrangler'
 import { D1CreditAccountsRepository } from '@/adapters/outbound/d1-credit-accounts-repository.ts'
@@ -12,6 +13,13 @@ import type {
     JobAdmissionResult,
 } from '@/application/ports/verification-job-admission-repository.ts'
 import { createDatabase, type Database } from '@/database/connection.ts'
+import type { VerificationJobItem } from '@/domain/entities/verification-job-item.ts'
+
+type StoredItem = Pick<VerificationJobItem, 'id' | 'email' | 'status'>
+
+function createEmails(count: number): string[] {
+    return Array.from({ length: count }, (_, index) => `recipient-${index + 1}@example.test`)
+}
 
 function createAdmissionInput(
     input: Omit<AdmitVerificationJobInput, 'idempotencyKey' | 'requestHash'>,
@@ -75,6 +83,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
         }
 
         async function assertSingleAdmission(input: AdmitVerificationJobInput): Promise<void> {
+            const totalCount = input.emails.length
             const jobs = await database.all(sql`
                 select id, total_count from verification_jobs where user_id = ${input.userId}
             `)
@@ -85,17 +94,141 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 select key, request_hash, resource_id from idempotency_keys where user_id = ${input.userId}
             `)
 
-            assert.deepEqual(jobs, [{ id: input.id, total_count: input.totalCount }])
-            assert.deepEqual(reservations, [{ operation_id: input.id, amount: input.totalCount, state: 'reserved' }])
+            assert.deepEqual(jobs, [{ id: input.id, total_count: totalCount }])
+            assert.deepEqual(reservations, [{ operation_id: input.id, amount: totalCount, state: 'reserved' }])
             assert.deepEqual(idempotencyKeys, [
                 { key: input.idempotencyKey, request_hash: input.requestHash, resource_id: input.id },
             ])
         }
 
+        async function readItems(jobId: string): Promise<StoredItem[]> {
+            return database.all<StoredItem>(sql`
+                select id, email, status from verification_job_items where job_id = ${jobId} order by email, id
+            `)
+        }
+
+        async function assertItemEmails(jobId: string, emails: string[]): Promise<void> {
+            const items = await readItems(jobId)
+
+            assert.deepEqual(
+                items.map(item => item.email),
+                [...emails].sort(),
+            )
+        }
+
+        async function prepareInlineAdmission(
+            emails: string[],
+            balance = emails.length,
+        ): Promise<{ input: AdmitVerificationJobInput; repository: D1VerificationJobAdmissionRepository }> {
+            const input = createAdmissionInput({ id: randomUUID(), userId, emails })
+            const repository = new D1VerificationJobAdmissionRepository(database)
+            const credits = new D1CreditAccountsRepository(database)
+            await credits.provision(userId, balance)
+
+            return { input, repository }
+        }
+
+        describe('inline items', () => {
+            it('creates one verification job item per email', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(3))
+
+                const result = await repository.admit(input)
+
+                assert.equal(result.kind, 'admitted')
+                await assertItemEmails(input.id, input.emails)
+            })
+
+            it('generates a unique ID for each item', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(4))
+
+                await repository.admit(input)
+
+                const items = await readItems(input.id)
+                const ids = items.map(item => item.id)
+                assert.equal(ids.length, input.emails.length)
+                assert.ok(ids.every(id => typeof id === 'string' && id.trim().length > 0))
+                assert.equal(new Set(ids).size, ids.length)
+            })
+
+            it('initializes all items with pending status', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(3))
+
+                await repository.admit(input)
+
+                const items = await readItems(input.id)
+                assert.deepEqual(
+                    items.map(item => item.status),
+                    ['pending', 'pending', 'pending'],
+                )
+            })
+
+            it('derives total count from the number of emails', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(4), 10)
+
+                const result = await repository.admit(input)
+
+                assert.equal(result.kind, 'admitted')
+                assert.equal(result.job.totalCount, input.emails.length)
+                const job = await database.get(sql`select total_count from verification_jobs where id = ${input.id}`)
+                assert.deepEqual(job, { total_count: input.emails.length })
+            })
+
+            it('reserves credits equal to the number of emails', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(4), 10)
+
+                await repository.admit(input)
+
+                const reservation = await database.get(sql`
+                    select amount, state from credit_reservations
+                    where user_id = ${userId} and operation_id = ${input.id}
+                `)
+                assert.deepEqual(reservation, { amount: input.emails.length, state: 'reserved' })
+            })
+
+            it('preserves duplicate email addresses', async () => {
+                const emails = ['repeat@example.test', 'other@example.test', 'repeat@example.test']
+                const { input, repository } = await prepareInlineAdmission(emails)
+
+                await repository.admit(input)
+
+                await assertItemEmails(input.id, emails)
+            })
+
+            it('inserts more than 100 emails using json_each()', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(1_000))
+                const batch = vi.spyOn(database, 'batchSql')
+
+                try {
+                    const result = await repository.admit(input)
+
+                    assert.equal(result.kind, 'admitted')
+                    await assertItemEmails(input.id, input.emails)
+
+                    const dialect = new SQLiteDialect()
+                    const statements = batch.mock.calls.flatMap(([queries]) =>
+                        queries.map(query => dialect.sqlToQuery(query).sql),
+                    )
+                    const itemInsert = /\binsert\s+into\s+"?verification_job_items\b/i
+                    assert.ok(statements.some(query => itemInsert.test(query) && /\bjson_each\s*\(/i.test(query)))
+                } finally {
+                    batch.mockRestore()
+                }
+            })
+
+            it('preserves email addresses containing special characters', async () => {
+                const emails = ["o'brien@example.test", 'First.Last+tag@example.test', 'under_score@example.test']
+                const { input, repository } = await prepareInlineAdmission(emails)
+
+                await repository.admit(input)
+
+                await assertItemEmails(input.id, emails)
+            })
+        })
+
         describe('successful admission', () => {
             it('admits when credits exactly match', async () => {
                 const totalCount = 5
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -113,7 +246,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('admits when credits exceed the cost', async () => {
                 const balance = 5
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, balance)
@@ -131,7 +264,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('creates one job and one reservation', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -154,7 +287,12 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 const jobId = randomUUID()
                 const totalCount = 3
                 const inputObjectKey = `verification-inputs/${jobId}.csv`
-                const input = createAdmissionInput({ id: jobId, userId, totalCount, inputObjectKey })
+                const input = createAdmissionInput({
+                    id: jobId,
+                    userId,
+                    emails: createEmails(totalCount),
+                    inputObjectKey,
+                })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -172,7 +310,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('initializes job status and counters', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -198,7 +336,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('rejects when credits are insufficient', async () => {
                 const availableCredits = 2
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, availableCredits)
@@ -212,7 +350,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 const balance = 5
                 const reservedCredits = 3
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, balance)
@@ -226,10 +364,10 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 assert.equal(result.kind, 'insufficient-funds')
             })
 
-            it('does not persist either record', async () => {
+            it('does not create items when credits are insufficient', async () => {
                 const availableCredits = 2
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, availableCredits)
@@ -246,12 +384,13 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 assert.equal(result.kind, 'insufficient-funds')
                 assert.deepEqual(jobs, [])
                 assert.deepEqual(reservations, [])
+                await assertItemEmails(input.id, [])
             })
 
             it('allows retry after receiving credits', async () => {
                 const initialCredits = 2
                 const additionalCredits = 1
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount: 3 })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(3) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, initialCredits)
@@ -272,11 +411,57 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
         })
 
         describe('idempotency', () => {
+            it('does not duplicate items on idempotent replay', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(3), 10)
+                const retry = { ...input, id: randomUUID() }
+
+                assert.equal((await repository.admit(input)).kind, 'admitted')
+                assert.equal((await repository.admit(retry)).kind, 'replay')
+
+                await assertItemEmails(input.id, input.emails)
+                await assertItemEmails(retry.id, [])
+            })
+
+            it('preserves original item IDs on replay', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(3))
+                assert.equal((await repository.admit(input)).kind, 'admitted')
+                const originalItems = await readItems(input.id)
+                assert.equal(originalItems.length, input.emails.length)
+
+                const replay = await repository.admit(input)
+
+                assert.equal(replay.kind, 'replay')
+                assert.deepEqual(await readItems(input.id), originalItems)
+            })
+
+            it('rejects different emails with the same count and idempotency key when the request hash differs', async () => {
+                const { input, repository } = await prepareInlineAdmission(createEmails(2), 10)
+                const retry = {
+                    ...input,
+                    id: randomUUID(),
+                    emails: ['new@example.test', 'other@example.test'],
+                    requestHash: 'b'.repeat(64),
+                }
+                assert.equal((await repository.admit(input)).kind, 'admitted')
+
+                const result = await repository.admit(retry)
+
+                assert.deepEqual(result, { kind: 'conflict' })
+                await assertSingleAdmission(input)
+                await assertItemEmails(input.id, input.emails)
+                await assertItemEmails(retry.id, [])
+            })
+
             it('replays identical admission', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
                 const inputObjectKey = `verification-inputs/${jobId}.csv`
-                const input = createAdmissionInput({ id: jobId, userId, totalCount, inputObjectKey })
+                const input = createAdmissionInput({
+                    id: jobId,
+                    userId,
+                    emails: createEmails(totalCount),
+                    inputObjectKey,
+                })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -298,10 +483,10 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 assert.deepEqual(reservations, [{ operation_id: jobId, amount: totalCount, state: 'reserved' }])
             })
 
-            it('rejects a different total count', async () => {
+            it('rejects a different email count with the same request hash', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -312,8 +497,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
                 const result = await repository.admit({
                     ...input,
-                    totalCount: 4,
-                    requestHash: 'b'.repeat(64),
+                    emails: [...input.emails, 'extra@example.test'],
                 })
                 const jobs = await database.all(sql`
                     select id, total_count from verification_jobs where user_id = ${userId}
@@ -331,7 +515,12 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 const jobId = randomUUID()
                 const totalCount = 3
                 const inputObjectKey = `verification-inputs/${jobId}.csv`
-                const input = createAdmissionInput({ id: jobId, userId, totalCount, inputObjectKey })
+                const input = createAdmissionInput({
+                    id: jobId,
+                    userId,
+                    emails: createEmails(totalCount),
+                    inputObjectKey,
+                })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -361,7 +550,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 const jobId = randomUUID()
                 const totalCount = 3
                 const billableCount = 2
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -397,7 +586,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('does not reopen a closed reservation', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const reservations = new D1CreditReservationRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
@@ -427,7 +616,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('replays the original job when the key is retried with a new job ID', async () => {
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -449,7 +638,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('replays a retry with a new job ID when credits are exhausted', async () => {
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -466,7 +655,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('rejects a different request with the same key and a new job ID', async () => {
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -478,7 +667,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 const result = await repository.admit({
                     ...input,
                     id: randomUUID(),
-                    totalCount: 4,
+                    emails: [...input.emails, 'extra@example.test'],
                     requestHash: 'b'.repeat(64),
                 })
 
@@ -488,7 +677,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('rejects a different request hash', async () => {
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -505,7 +694,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('rejects reusing a job ID under a different key', async () => {
                 const totalCount = 3
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -522,10 +711,46 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
         })
 
         describe('atomicity', () => {
+            async function assertItemInsertRollsBack(failOn: 'first item' | 'subsequent item'): Promise<void> {
+                const { input, repository } = await prepareInlineAdmission(createEmails(3))
+                const condition =
+                    failOn === 'subsequent item'
+                        ? sql`and exists (select 1 from verification_job_items where job_id = new.job_id)`
+                        : sql``
+
+                await database.run(
+                    sql`
+                        create trigger reject_admission_item_insert
+                        before insert on verification_job_items
+                        when new.job_id = ${input.id} ${condition}
+                        begin
+                            select raise(abort, 'synthetic admission item insert failure');
+                        end
+                    `.inlineParams(),
+                )
+
+                try {
+                    await assert.rejects(() => repository.admit(input), /synthetic admission item insert failure/)
+                } finally {
+                    await database.run(sql`drop trigger if exists reject_admission_item_insert`)
+                }
+
+                await assertNoAdmissionRecords(userId)
+                await assertItemEmails(input.id, [])
+            }
+
+            it('rolls back admission when item insertion fails', async () => {
+                await assertItemInsertRollsBack('first item')
+            })
+
+            it('rolls back all items when insertion of a subsequent item fails', async () => {
+                await assertItemInsertRollsBack('subsequent item')
+            })
+
             it('rolls back when job creation fails', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -558,7 +783,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('does not create a job when reservation fails', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -586,10 +811,10 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 await assertNoAdmissionRecords(userId)
             })
 
-            it('propagates database failures', async () => {
+            it('rolls back items when idempotency record creation fails', async () => {
                 const jobId = randomUUID()
                 const totalCount = 3
-                const input = createAdmissionInput({ id: jobId, userId, totalCount })
+                const input = createAdmissionInput({ id: jobId, userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, totalCount)
@@ -615,6 +840,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 }
 
                 await assertNoAdmissionRecords(userId)
+                await assertItemEmails(input.id, [])
             })
         })
 
@@ -639,8 +865,8 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             it('prevents over-reservation', async () => {
                 const balance = 5
                 const totalCount = 3
-                const firstInput = createAdmissionInput({ id: randomUUID(), userId, totalCount })
-                const secondInput = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                const firstInput = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
+                const secondInput = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(totalCount) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, balance)
@@ -659,8 +885,8 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 })
             })
 
-            it('handles concurrent identical admissions', async () => {
-                const input = createAdmissionInput({ id: randomUUID(), userId, totalCount: 3 })
+            it('does not duplicate items during concurrent identical admissions', async () => {
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(3) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -673,10 +899,11 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 assert.ok(admitted)
                 assert.deepEqual(replay, { kind: 'replay', job: admitted.job })
                 await assertSingleAdmission(input)
+                await assertItemEmails(input.id, input.emails)
             })
 
             it('handles concurrent retries of one key with different job IDs', async () => {
-                const firstInput = createAdmissionInput({ id: randomUUID(), userId, totalCount: 3 })
+                const firstInput = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(3) })
                 const secondInput = { ...firstInput, id: randomUUID() }
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
@@ -693,8 +920,12 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
             })
 
             it('handles concurrent conflicting admissions', async () => {
-                const firstInput = createAdmissionInput({ id: randomUUID(), userId, totalCount: 3 })
-                const secondInput = { ...firstInput, totalCount: 4, requestHash: 'b'.repeat(64) }
+                const firstInput = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(3) })
+                const secondInput = {
+                    ...firstInput,
+                    emails: [...firstInput.emails, 'extra@example.test'],
+                    requestHash: 'b'.repeat(64),
+                }
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -725,36 +956,63 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
                 }
             }
 
-            it('rejects invalid total counts', async () => {
+            it('rejects invalid email addresses before running the admission batch', async () => {
                 const credits = new D1CreditAccountsRepository(database)
                 await credits.provision(userId, 10)
-                const invalidTotalCounts = [
-                    0,
-                    -1,
-                    1.5,
-                    Number.NaN,
-                    Number.POSITIVE_INFINITY,
-                    Number.NEGATIVE_INFINITY,
-                    Number.MAX_SAFE_INTEGER + 1,
-                ]
 
-                for (const totalCount of invalidTotalCounts) {
-                    const input = createAdmissionInput({ id: randomUUID(), userId, totalCount })
+                for (const email of ['not-an-email', 'recipient@']) {
+                    const input = createAdmissionInput({
+                        id: randomUUID(),
+                        userId,
+                        emails: ['valid@example.test', email],
+                    })
 
-                    await assertRejectedBeforeAdmissionBatch(input, `totalCount ${totalCount}`)
+                    await assertRejectedBeforeAdmissionBatch(input, `email ${JSON.stringify(email)}`)
                 }
+
+                await assertNoAdmissionRecords(userId)
+            })
+
+            it('rejects blank email addresses', async () => {
+                for (const blank of ['', '  ', ' \t\n ']) {
+                    const input = createAdmissionInput({
+                        id: randomUUID(),
+                        userId,
+                        emails: ['valid@example.test', blank],
+                    })
+
+                    await assertRejectedBeforeAdmissionBatch(input, 'blank email')
+                }
+                await assertNoAdmissionRecords(userId)
+            })
+
+            it('rejects inline input exceeding the configured limit', async () => {
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(1_001) })
+
+                await assertRejectedBeforeAdmissionBatch(input, 'more than 1,000 emails')
+
+                await assertNoAdmissionRecords(userId)
+            })
+
+            it('rejects an empty email array', async () => {
+                const input = createAdmissionInput({ id: randomUUID(), userId, emails: [] })
+                const credits = new D1CreditAccountsRepository(database)
+                await credits.provision(userId, 10)
+
+                await assertRejectedBeforeAdmissionBatch(input, 'empty email array')
 
                 await assertNoAdmissionRecords(userId)
             })
 
             it('rejects blank IDs', async () => {
                 const totalCount = 3
+                const emails = createEmails(totalCount)
                 const credits = new D1CreditAccountsRepository(database)
                 await credits.provision(userId, totalCount)
 
                 for (const blankId of ['', ' \t\n ']) {
-                    const blankJobIdInput = createAdmissionInput({ id: blankId, userId, totalCount })
-                    const blankUserIdInput = createAdmissionInput({ id: randomUUID(), userId: blankId, totalCount })
+                    const blankJobIdInput = createAdmissionInput({ id: blankId, userId, emails })
+                    const blankUserIdInput = createAdmissionInput({ id: randomUUID(), userId: blankId, emails })
 
                     await assertRejectedBeforeAdmissionBatch(blankJobIdInput, `job ID ${JSON.stringify(blankId)}`)
                     await assertRejectedBeforeAdmissionBatch(blankUserIdInput, `user ID ${JSON.stringify(blankId)}`)
@@ -766,7 +1024,7 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('rejects nonexistent users', async () => {
                 const missingUserId = randomUUID()
-                const input = createAdmissionInput({ id: randomUUID(), userId: missingUserId, totalCount: 3 })
+                const input = createAdmissionInput({ id: randomUUID(), userId: missingUserId, emails: createEmails(3) })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
                 await credits.provision(userId, 10)
@@ -780,18 +1038,18 @@ describe(D1VerificationJobAdmissionRepository.name, () => {
 
             it('isolates users', async () => {
                 const otherUserId = randomUUID()
-                const firstInput = createAdmissionInput({ id: randomUUID(), userId, totalCount: 3 })
+                const firstInput = createAdmissionInput({ id: randomUUID(), userId, emails: createEmails(3) })
                 const otherInput = {
                     ...firstInput,
                     id: randomUUID(),
                     userId: otherUserId,
-                    totalCount: 4,
+                    emails: createEmails(4),
                     requestHash: 'b'.repeat(64),
                 }
                 const unaffordableInput = createAdmissionInput({
                     id: randomUUID(),
                     userId: otherUserId,
-                    totalCount: 5,
+                    emails: createEmails(5),
                 })
                 const credits = new D1CreditAccountsRepository(database)
                 const repository = new D1VerificationJobAdmissionRepository(database)
