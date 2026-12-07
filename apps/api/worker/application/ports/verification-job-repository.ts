@@ -1,6 +1,6 @@
 import { VerificationJob } from '@/domain/entities/verification-job.ts'
 
-export interface CreateVerificationJobInput {
+export interface VerificationJobRepositoryCreateInput {
     id: string
     userId: string
     totalCount: number
@@ -13,6 +13,6 @@ export interface GetVerificationJobInput {
 }
 
 export interface VerificationJobRepository {
-    create(input: CreateVerificationJobInput): Promise<VerificationJob>
+    create(input: VerificationJobRepositoryCreateInput): Promise<VerificationJob>
     getById(input: GetVerificationJobInput): Promise<VerificationJob | null>
 }

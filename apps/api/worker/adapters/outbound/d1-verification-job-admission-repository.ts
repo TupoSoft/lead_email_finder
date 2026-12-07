@@ -1,7 +1,7 @@
 import {
     AdmitVerificationJobInput,
     JobAdmissionResult,
-    VerificationJobAdmissionRepository,
+    VerificationJobAdmissionRepository
 } from '@/application/ports/verification-job-admission-repository.ts'
 import { Database } from '@/database/connection.ts'
 import { SQL, sql } from 'drizzle-orm'
@@ -10,20 +10,17 @@ import { CreditReservationRow } from '@/adapters/outbound/credit-reservation-row
 import { IdempotencyKeyRow } from '@/adapters/outbound/idempotency-key-row.ts'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
-
-const nonBlankString = z.string().refine(arg => arg.trim().length > 0, {
-    error: 'must be nonblank',
-})
+import { nonBlank } from '@/shared/validation/non-blank.ts'
 
 const MAX_INLINE_EMAILS = 1_000
 
 const admitInputSchema = z.object({
-    id: nonBlankString,
-    userId: nonBlankString,
+    id: nonBlank,
+    userId: nonBlank,
     emails: z.array(z.email()).min(1).max(MAX_INLINE_EMAILS),
-    inputObjectKey: nonBlankString.optional(),
-    idempotencyKey: nonBlankString,
-    requestHash: nonBlankString,
+    inputObjectKey: nonBlank.optional(),
+    idempotencyKey: nonBlank,
+    requestHash: nonBlank,
 })
 
 type AdmissionStateRow = { insufficient_funds: number } & (
