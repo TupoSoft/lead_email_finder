@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { D1VerificationJobAdmissionRepository } from '@/adapters/outbound/d1-verification-job-admission-repository.ts'
 import {
     CreateVerificationJob,
     CreateVerificationJobExecuteInput,
@@ -8,10 +7,11 @@ import { CreateVerificationJobInputInvalidError } from '@/application/use-cases/
 import { randomUUID } from 'node:crypto'
 import { InsufficientFundsError } from '@/application/use-cases/create-verification-job/insufficient-funds-error.ts'
 import { IdempotencyConflictError } from '@/application/use-cases/create-verification-job/idempotency-conflict-error.ts'
+import { VerificationJobAdmissionRepository } from '@/application/ports/verification-job-admission-repository.ts'
 
 describe(CreateVerificationJob.name, () => {
     const jobId = '5cb2c3dd-6a30-45e2-8d2e-035556192e74'
-    const admit = vi.fn<D1VerificationJobAdmissionRepository['admit']>()
+    const admit = vi.fn<VerificationJobAdmissionRepository['admit']>()
     const generateJobId = vi.fn(randomUUID).mockReturnValue(jobId)
     const createVerificationJob = new CreateVerificationJob({ admit }, generateJobId)
 
@@ -49,16 +49,37 @@ describe(CreateVerificationJob.name, () => {
     it('should return a job ID when the email list is valid', async () => {
         const input = inputWithEmails(['hello@example.com'])
         mockAdmission(input)
+        await expect(createVerificationJob.execute(input)).resolves.toEqual({ jobId })
+    })
 
-        const result = await createVerificationJob.execute(input)
+    it('should pass all expected arguments to repository', async () => {
+        const input = inputWithEmails(['hello@example.com'])
 
-        expect(result).toEqual({ jobId })
+        mockAdmission(input)
+
+        await expect(createVerificationJob.execute(input)).resolves.toEqual({ jobId })
+
+        expect(admit).toHaveBeenCalledWith({
+            id: jobId,
+            userId: input.userId,
+            emails: input.emails,
+            idempotencyKey: input.idempotencyKey,
+            requestHash: expect.any(String) as string,
+        })
     })
 
     it('should reject when the email list is empty', async () => {
         await expect(createVerificationJob.execute(inputWithEmails([]))).rejects.toThrow(
             CreateVerificationJobInputInvalidError,
         )
+    })
+
+    it('should not invoke repository when the input is invalid', async () => {
+        await expect(createVerificationJob.execute(inputWithEmails([]))).rejects.toThrow(
+            CreateVerificationJobInputInvalidError,
+        )
+
+        expect(admit).not.toHaveBeenCalled()
     })
 
     it('should reject when the email count exceeds the limit', async () => {
@@ -95,7 +116,7 @@ describe(CreateVerificationJob.name, () => {
         )
     })
 
-    it('should lowercase emails', async () => {
+    it('should lowercase the domain', async () => {
         const input = inputWithEmails(['   HELLO@EXAMPLE.COM    '])
         mockAdmission(input)
 
@@ -103,7 +124,7 @@ describe(CreateVerificationJob.name, () => {
 
         expect(admit).toHaveBeenCalledWith(
             expect.objectContaining({
-                emails: ['hello@example.com'],
+                emails: ['HELLO@example.com'],
             }),
         )
     })
@@ -155,5 +176,97 @@ describe(CreateVerificationJob.name, () => {
         await expect(createVerificationJob.execute(inputWithEmails(['hello@example.com']))).rejects.toThrow(
             new Error('Unexpected error'),
         )
+    })
+
+    it('should produce identical hash for identical inputs', async () => {
+        const input = inputWithEmails(['hello@example.com'])
+
+        mockAdmission(input)
+        mockAdmission(input)
+
+        await createVerificationJob.execute(input)
+        await createVerificationJob.execute(input)
+
+        expect.assert(admit.mock.calls[0])
+        expect.assert(admit.mock.calls[1])
+
+        const [[firstAdmitInput], [secondAdmitInput]] = admit.mock.calls
+
+        expect(firstAdmitInput.requestHash).toBe(secondAdmitInput.requestHash)
+    })
+
+    it('should not include job ID in request hash', async () => {
+        const input = inputWithEmails(['hello@example.com'])
+
+        generateJobId.mockReturnValueOnce(randomUUID())
+        generateJobId.mockReturnValueOnce(randomUUID())
+
+        mockAdmission(input)
+        mockAdmission(input)
+
+        await createVerificationJob.execute(input)
+        await createVerificationJob.execute(input)
+
+        expect.assert(admit.mock.calls[0])
+        expect.assert(admit.mock.calls[1])
+
+        const [[firstAdmitInput], [secondAdmitInput]] = admit.mock.calls
+
+        expect(firstAdmitInput.id).not.toBe(secondAdmitInput.id)
+        expect(firstAdmitInput.requestHash).toBe(secondAdmitInput.requestHash)
+    })
+
+    it('should produce different inputs for different hashes', async () => {
+        const firstInput = inputWithEmails(['hello@example.com'])
+        const secondInput = inputWithEmails(['HELLO@example.com'])
+
+        mockAdmission(firstInput)
+        mockAdmission(secondInput)
+
+        await createVerificationJob.execute(firstInput)
+        await createVerificationJob.execute(secondInput)
+
+        expect.assert(admit.mock.calls[0])
+        expect.assert(admit.mock.calls[1])
+
+        const [[firstAdmitInput], [secondAdmitInput]] = admit.mock.calls
+
+        expect(firstAdmitInput.requestHash).not.toBe(secondAdmitInput.requestHash)
+    })
+
+    it('should produce identical hash for identical emails after normalization', async () => {
+        const firstInput = inputWithEmails(['hello@example.com'])
+        const secondInput = inputWithEmails(['hello@EXAMPLE.COM'])
+
+        mockAdmission(firstInput)
+        mockAdmission(secondInput)
+
+        await createVerificationJob.execute(firstInput)
+        await createVerificationJob.execute(secondInput)
+
+        expect.assert(admit.mock.calls[0])
+        expect.assert(admit.mock.calls[1])
+
+        const [[firstAdmitInput], [secondAdmitInput]] = admit.mock.calls
+
+        expect(firstAdmitInput.requestHash).toBe(secondAdmitInput.requestHash)
+    })
+
+    it('should produce different hashes for different email ordering', async () => {
+        const firstInput = inputWithEmails(['hello@example.com', 'danilo@example.com'])
+        const secondInput = inputWithEmails(['danilo@example.com', 'hello@example.com'])
+
+        mockAdmission(firstInput)
+        mockAdmission(secondInput)
+
+        await createVerificationJob.execute(firstInput)
+        await createVerificationJob.execute(secondInput)
+
+        expect.assert(admit.mock.calls[0])
+        expect.assert(admit.mock.calls[1])
+
+        const [[firstAdmitInput], [secondAdmitInput]] = admit.mock.calls
+
+        expect(firstAdmitInput.requestHash).not.toBe(secondAdmitInput.requestHash)
     })
 })

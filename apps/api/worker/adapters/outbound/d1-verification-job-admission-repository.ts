@@ -1,7 +1,7 @@
 import {
     AdmitVerificationJobInput,
     JobAdmissionResult,
-    VerificationJobAdmissionRepository
+    VerificationJobAdmissionRepository,
 } from '@/application/ports/verification-job-admission-repository.ts'
 import { Database } from '@/database/connection.ts'
 import { SQL, sql } from 'drizzle-orm'
@@ -11,8 +11,7 @@ import { IdempotencyKeyRow } from '@/adapters/outbound/idempotency-key-row.ts'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import { nonBlank } from '@/shared/validation/non-blank.ts'
-
-const MAX_INLINE_EMAILS = 1_000
+import { MAX_INLINE_EMAILS } from '@/shared/policies/verification-job-limits.ts'
 
 const admitInputSchema = z.object({
     id: nonBlank,

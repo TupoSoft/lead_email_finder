@@ -5,12 +5,11 @@ import { CreateVerificationJobInputInvalidError } from '@/application/use-cases/
 import { nonBlankEmail, nonBlank } from '@/shared/validation/non-blank.ts'
 import { InsufficientFundsError } from '@/application/use-cases/create-verification-job/insufficient-funds-error.ts'
 import { IdempotencyConflictError } from '@/application/use-cases/create-verification-job/idempotency-conflict-error.ts'
+import { MAX_INLINE_EMAILS } from '@/shared/policies/verification-job-limits.ts'
 
 export interface CreateVerificationJobExecuteOutput {
     jobId: string
 }
-
-const MAX_INLINE_EMAILS = 1_000
 
 const inputSchema = z.strictObject({
     userId: nonBlank,
