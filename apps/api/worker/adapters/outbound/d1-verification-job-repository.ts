@@ -1,5 +1,5 @@
 import {
-    CreateVerificationJobInput,
+    VerificationJobRepositoryCreateInput,
     GetVerificationJobInput,
     VerificationJobRepository,
 } from '@/application/ports/verification-job-repository.ts'
@@ -29,7 +29,7 @@ const getByIdSchema = z.object({
 export class D1VerificationJobRepository implements VerificationJobRepository {
     constructor(private readonly database: Database) {}
 
-    async create(input: CreateVerificationJobInput): Promise<VerificationJob> {
+    async create(input: VerificationJobRepositoryCreateInput): Promise<VerificationJob> {
         const parsedInput = createInputSchema.parse(input)
 
         const verificationJobRow = await this.insertVerificationJob(parsedInput)
@@ -46,7 +46,7 @@ export class D1VerificationJobRepository implements VerificationJobRepository {
         userId,
         totalCount,
         inputObjectKey,
-    }: CreateVerificationJobInput): Promise<VerificationJobRow | undefined> {
+    }: VerificationJobRepositoryCreateInput): Promise<VerificationJobRow | undefined> {
         try {
             return await this.database
                 .get<VerificationJobRow>(sql`insert into verification_jobs (id, user_id, status, total_count, input_object_key)
