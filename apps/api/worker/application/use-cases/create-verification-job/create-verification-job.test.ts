@@ -5,10 +5,15 @@ import {
     CreateVerificationJobExecuteInput,
 } from '@/application/use-cases/create-verification-job/create-verification-job.ts'
 import { CreateVerificationJobInputInvalidError } from '@/application/use-cases/create-verification-job/create-verification-job-input-invalid-error.ts'
+import { randomUUID } from 'node:crypto'
+import { InsufficientFundsError } from '@/application/use-cases/create-verification-job/insufficient-funds-error.ts'
+import { IdempotencyConflictError } from '@/application/use-cases/create-verification-job/idempotency-conflict-error.ts'
 
 describe(CreateVerificationJob.name, () => {
+    const jobId = '5cb2c3dd-6a30-45e2-8d2e-035556192e74'
     const admit = vi.fn<D1VerificationJobAdmissionRepository['admit']>()
-    const createVerificationJob = new CreateVerificationJob({ admit })
+    const generateJobId = vi.fn(randomUUID).mockReturnValue(jobId)
+    const createVerificationJob = new CreateVerificationJob({ admit }, generateJobId)
 
     beforeEach(() => {
         admit.mockReset()
@@ -28,7 +33,7 @@ describe(CreateVerificationJob.name, () => {
         admit.mockResolvedValueOnce({
             kind: 'admitted',
             job: {
-                id: 'uuid',
+                id: jobId,
                 userId,
                 status: 'pending',
                 totalCount: emails.length,
@@ -47,7 +52,7 @@ describe(CreateVerificationJob.name, () => {
 
         const result = await createVerificationJob.execute(input)
 
-        expect(result).toEqual({ jobId: 'uuid' })
+        expect(result).toEqual({ jobId })
     })
 
     it('should reject when the email list is empty', async () => {
@@ -57,9 +62,9 @@ describe(CreateVerificationJob.name, () => {
     })
 
     it('should reject when the email count exceeds the limit', async () => {
-        await expect(inputWithEmails(Array<string>(1_001).fill('hello@example.com'))).rejects.toThrow(
-            CreateVerificationJobInputInvalidError,
-        )
+        await expect(
+            createVerificationJob.execute(inputWithEmails(Array<string>(1_001).fill('hello@example.com'))),
+        ).rejects.toThrow(CreateVerificationJobInputInvalidError)
     })
 
     it('should return job ID when email count equals limit', async () => {
@@ -68,7 +73,7 @@ describe(CreateVerificationJob.name, () => {
 
         const result = await createVerificationJob.execute(input)
 
-        expect(result).toEqual({ jobId: 'uuid' })
+        expect(result).toEqual({ jobId })
     })
 
     it('should reject when there are invalid emails', async () => {
@@ -126,8 +131,29 @@ describe(CreateVerificationJob.name, () => {
 
         expect(admit).toHaveBeenCalledWith(
             expect.objectContaining({
-                id: expect.not.stringContaining('uuid') as string,
+                id: jobId,
             }),
+        )
+    })
+
+    it('should reject when insufficient funds', async () => {
+        admit.mockResolvedValue({ kind: 'insufficient-funds' })
+        await expect(createVerificationJob.execute(inputWithEmails(['hello@example.com']))).rejects.toThrow(
+            InsufficientFundsError,
+        )
+    })
+
+    it('should reject when there is idempotency conflict', async () => {
+        admit.mockResolvedValue({ kind: 'conflict' })
+        await expect(createVerificationJob.execute(inputWithEmails(['hello@example.com']))).rejects.toThrow(
+            IdempotencyConflictError,
+        )
+    })
+
+    it('should propagate unexpected error from repository', async () => {
+        admit.mockRejectedValue(new Error('Unexpected error'))
+        await expect(createVerificationJob.execute(inputWithEmails(['hello@example.com']))).rejects.toThrow(
+            new Error('Unexpected error'),
         )
     })
 })
