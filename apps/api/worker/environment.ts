@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { RequestIdVariables } from 'hono/request-id'
 
 const originError = 'APP_BASE_URL must be an HTTP(S) origin.'
 const senderError = 'AUTH_MAIL_FROM must be a single email address, optionally with a display name.'
@@ -95,5 +96,5 @@ export type VerifiedUser = {
 export type WorkerEnvironment = {
     // Use schema input types rather than Wrangler's configured string literals.
     Bindings: Omit<Env, keyof z.input<typeof environmentSchema>> & z.input<typeof environmentSchema>
-    Variables: { requestId: string; user: VerifiedUser }
+    Variables: { user: VerifiedUser } & RequestIdVariables
 }
