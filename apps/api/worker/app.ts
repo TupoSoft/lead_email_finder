@@ -9,6 +9,7 @@ import { billingRoutes } from '@/adapters/inbound/http/routes/billing-routes'
 import verificationJobRoutes from '@/adapters/inbound/http/routes/verification-job-routes.ts'
 import { D1VerificationJobAdmissionRepository } from '@/adapters/outbound/d1-verification-job-admission-repository.ts'
 import { CreateVerificationJob } from '@/application/use-cases/create-verification-job/create-verification-job.ts'
+import { createDatabase } from '@/database/connection.ts'
 
 const app = new Hono<WorkerEnvironment>()
 
@@ -20,7 +21,8 @@ app.route('/v1/billing', billingRoutes)
 app.route(
     '/v1/verification-jobs',
     verificationJobRoutes(env => {
-        const repository = new D1VerificationJobAdmissionRepository(env.DB)
+        const database = createDatabase(env.DB)
+        const repository = new D1VerificationJobAdmissionRepository(database)
         return new CreateVerificationJob(repository)
     }),
 )
