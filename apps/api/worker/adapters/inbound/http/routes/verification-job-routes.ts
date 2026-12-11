@@ -8,6 +8,7 @@ import { MAX_INLINE_EMAILS } from '@/shared/policies/verification-job-limits.ts'
 import { requireIdempotencyKey } from '@/adapters/inbound/http/middleware/require-idempotency-key.ts'
 import { InsufficientFundsError } from '@/application/use-cases/create-verification-job/insufficient-funds-error.ts'
 import { IdempotencyConflictError } from '@/application/use-cases/create-verification-job/idempotency-conflict-error.ts'
+import { requireVerifiedUser } from '@/auth.ts'
 
 const createBodySchema = z.strictObject({
     emails: z.array(nonBlankEmail).min(1).max(MAX_INLINE_EMAILS),
@@ -17,6 +18,8 @@ export default function verificationJobRoutes(
     createUseCase: (env: WorkerEnvironment['Bindings']) => Pick<CreateVerificationJob, 'execute'>,
 ): Hono<WorkerEnvironment> {
     const app = new Hono<WorkerEnvironment>()
+
+    app.use('/*', requireVerifiedUser)
 
     app.post('/', requireIdempotencyKey, sValidator('json', createBodySchema), async c => {
         const idempotencyKey = c.req.valid('header')['idempotency-key']
