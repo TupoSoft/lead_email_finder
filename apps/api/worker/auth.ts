@@ -6,7 +6,6 @@ import { symmetricEncrypt } from 'better-auth/crypto'
 import { magicLink } from 'better-auth/plugins/magic-link'
 import { google, verifyGoogleIdToken } from 'better-auth/social-providers'
 import { sql } from 'drizzle-orm'
-import type { MiddlewareHandler } from 'hono'
 import type { AuthMailDelivery } from '../src/libs/better-auth/src'
 import {
     createMagicLinkMessage,
@@ -17,12 +16,7 @@ import { browserAuthFailure, browserAuthPolicy, browserAuthResponse } from './au
 import { betterAuthOptions } from './auth-options'
 import { wrapCanonicalIdentityAdapter } from './auth-identity-adapter'
 import { createDatabase, type Database } from '@/database/connection'
-import {
-    authConfigurationSchema,
-    environmentSchema,
-    type AuthConfiguration,
-    type WorkerEnvironment,
-} from './environment'
+import { type AuthConfiguration, authConfigurationSchema, type WorkerEnvironment } from './environment'
 import { D1CreditAccountsRepository } from '@/adapters/outbound/d1-credit-accounts-repository'
 import { sessions } from '@/database/schema/sessions.ts'
 import { users } from '@/database/schema/users.ts'
@@ -172,61 +166,4 @@ export function auth(environment: WorkerEnvironment['Bindings'], requestId?: str
     const mailDelivery = createAuthMailDelivery(environment)
 
     return createAuth(database, environment, mailDelivery, requestId)
-}
-
-export const requireApplicationMutation: MiddlewareHandler<WorkerEnvironment> = async (context, next) => {
-    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(context.req.method)) {
-        return next()
-    }
-
-    const origin = environmentSchema.shape.APP_BASE_URL.parse(context.env.APP_BASE_URL)
-
-    if (context.req.header('Origin') !== origin) {
-        return context.json({ code: 'origin_not_allowed' }, 403)
-    }
-
-    const contentType = context.req.header('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase()
-
-    if (contentType !== 'application/json') {
-        return context.json({ code: 'json_required' }, 415)
-    }
-
-    return next()
-}
-
-export const requireVerifiedUser: MiddlewareHandler<WorkerEnvironment> = async (context, next) => {
-    context.header('Cache-Control', 'no-store')
-
-    const auth = createAuth(createDatabase(context.env.DB), context.env)
-    const result = await auth.api.getSession({ headers: context.req.raw.headers, returnHeaders: true })
-
-    for (const cookie of result.headers.getSetCookie()) {
-        context.header('Set-Cookie', cookie, { append: true })
-    }
-
-    if (!result.response) {
-        return context.json({ code: 'authentication_required' }, 401)
-    }
-
-    if (!result.response.user.emailVerified) {
-        return context.json({ code: 'email_verification_required' }, 403)
-    }
-
-    const currentUser = result.response.user
-
-    // Repair an identity/session committed before an interrupted provisioning attempt.
-    const creditAccounts = new D1CreditAccountsRepository(createDatabase(context.env.DB))
-    const allowance = environmentSchema.shape.INITIAL_CREDIT_ALLOWANCE.parse(context.env.INITIAL_CREDIT_ALLOWANCE)
-
-    await creditAccounts.provision(currentUser.id, allowance)
-
-    context.set('user', {
-        id: currentUser.id,
-        name: currentUser.name,
-        email: currentUser.email,
-        emailVerified: currentUser.emailVerified,
-        image: currentUser.image ?? null,
-    })
-
-    return next()
 }
