@@ -1,7 +1,7 @@
 // noinspection SqlWithoutWhere
 
 import assert from 'node:assert/strict'
-import { createHmac, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { sql, type SQL } from 'drizzle-orm'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, it, vi } from 'vitest'
@@ -12,9 +12,9 @@ import { createAuth } from './auth'
 import { authConfigurationSchema, type WorkerEnvironment } from './environment'
 import { D1CreditAccountsRepository } from '@/adapters/outbound/d1-credit-accounts-repository'
 import { createDatabase, type Database } from '@/database/connection'
+import { seedTestSession, testAuthSecret } from '@/test/seed-session'
 
 const origin = 'http://localhost:53000'
-const secret = 'test-only-better-auth-secret-at-least-thirty-two-characters'
 
 type LedgerEntry = {
     id: string
@@ -33,7 +33,7 @@ function environment(allowance = '10'): WorkerEnvironment['Bindings'] {
     return {
         ...platform.env,
         APP_BASE_URL: origin,
-        BETTER_AUTH_SECRET: secret,
+        BETTER_AUTH_SECRET: testAuthSecret,
         GOOGLE_CLIENT_ID: 'test-google-client-id',
         GOOGLE_CLIENT_SECRET: 'test-google-client-secret',
         INITIAL_CREDIT_ALLOWANCE: allowance,
@@ -48,22 +48,8 @@ async function request(path: string, cookie?: string, allowance?: string): Promi
     )
 }
 
-async function seedSession(verified = true): Promise<{ userId: string; cookie: string }> {
-    const userId = randomUUID()
-    const token = randomUUID()
-    const now = Date.now()
-    const signature = createHmac('sha256', secret).update(token).digest('base64')
-
-    await database.run(sql`
-        insert into users (id, name, email, email_verified, created_at, updated_at)
-        values (${userId}, 'Credit Test', ${`${userId}@example.test`}, ${Number(verified)}, ${now}, ${now})
-    `)
-    await database.run(sql`
-        insert into sessions (id, user_id, token, expires_at, created_at, updated_at)
-        values (${randomUUID()}, ${userId}, ${token}, ${now + 86_400_000}, ${now}, ${now})
-    `)
-
-    return { userId, cookie: `better-auth.session_token=${encodeURIComponent(`${token}.${signature}`)}` }
+function seedSession(verified = true): Promise<{ userId: string; cookie: string }> {
+    return seedTestSession(database, verified)
 }
 
 function ledgerEntries(): Promise<LedgerEntry[]> {

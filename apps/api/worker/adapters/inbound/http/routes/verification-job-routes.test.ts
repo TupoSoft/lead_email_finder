@@ -1,31 +1,34 @@
 import { beforeEach, describe, vi, test, expect } from 'vitest'
-import { CreateVerificationJob } from '@/application/use-cases/create-verification-job/create-verification-job.ts'
+import type { CreateVerificationJob } from '@/application/use-cases/create-verification-job/create-verification-job.ts'
 import { Hono } from 'hono'
-import { WorkerEnvironment } from '@/environment.ts'
+import type { WorkerEnvironment } from '@/environment.ts'
 import verificationJobRoutes from '@/adapters/inbound/http/routes/verification-job-routes.ts'
 import { InsufficientFundsError } from '@/application/use-cases/create-verification-job/insufficient-funds-error.ts'
 import { IdempotencyConflictError } from '@/application/use-cases/create-verification-job/idempotency-conflict-error.ts'
 
+const userId = 'user-42'
+
+vi.mock(import('@/adapters/inbound/http/middleware/require-verified-user.ts'), () => ({
+    requireVerifiedUser: async (c, next) => {
+        c.set('user', {
+            id: userId,
+            name: 'Test User',
+            email: 'owner@example.test',
+            emailVerified: true,
+            image: null,
+        })
+
+        await next()
+    },
+}))
+
 describe('Verification Job Routes', () => {
     describe('POST /v1/verification-jobs', () => {
         const jobId = 'job-123'
-        const userId = 'user-42'
         const idempotencyKey = 'idempotency-key'
 
         const execute = vi.fn<CreateVerificationJob['execute']>()
         const app = new Hono<WorkerEnvironment>()
-
-        app.use('*', async (c, next) => {
-            c.set('user', {
-                id: userId,
-                name: 'Test User',
-                email: 'owner@example.test',
-                emailVerified: true,
-                image: null,
-            })
-
-            await next()
-        })
 
         app.route(
             '/v1/verification-jobs',
@@ -36,7 +39,7 @@ describe('Verification Job Routes', () => {
             execute.mockReset()
         })
 
-        async function sendRequest(input: object, headers?: object): Promise<Response> {
+        async function sendRequest(input: object, headers?: Record<string, string>): Promise<Response> {
             return app.request('/v1/verification-jobs', {
                 method: 'POST',
                 headers: {
@@ -80,12 +83,9 @@ describe('Verification Job Routes', () => {
         ])('should return 400 when $description', async ({ input }) => {
             const response = await sendRequest(input)
 
-            const data = await response.json<{ success: boolean; error: object[] }>()
-
             expect(execute).not.toHaveBeenCalled()
             expect(response.status).toBe(400)
-            expect(data.success).toBe(false)
-            expect(data.error).to.be.an('array').with.length.greaterThan(0)
+            await expect(response.json()).resolves.toEqual({ code: 'invalid_request_body' })
         })
 
         test.for([1, 1_000])('should accept %i emails', async count => {
@@ -100,8 +100,9 @@ describe('Verification Job Routes', () => {
         test.for(['     ', ''])('should return 400 when idempotency key header is %s', async key => {
             const response = await sendRequest({ emails: ['hello@example.com'] }, { 'Idempotency-Key': key })
 
+            expect(execute).not.toHaveBeenCalled()
             expect(response.status).toBe(400)
-            await expect(response.json()).resolves.toEqual({ error: 'Idempotency-Key must be present and nonblank' })
+            await expect(response.json()).resolves.toEqual({ code: 'idempotency_key_required' })
         })
 
         test('should return 400 when idempotency key is missing', async () => {
@@ -113,20 +114,21 @@ describe('Verification Job Routes', () => {
                 body: JSON.stringify({ emails: ['hello@example.com'] }),
             })
 
+            expect(execute).not.toHaveBeenCalled()
             expect(response.status).toBe(400)
-            await expect(response.json()).resolves.toEqual({ error: 'Idempotency-Key must be present and nonblank' })
+            await expect(response.json()).resolves.toEqual({ code: 'idempotency_key_required' })
         })
 
         test.for([
-            { code: 402, error: new InsufficientFundsError() },
-            { code: 409, error: new IdempotencyConflictError() },
-        ])('should return $code when use case throws $error.name', async ({ code, error }) => {
+            { status: 402, code: 'insufficient_funds', error: new InsufficientFundsError() },
+            { status: 409, code: 'idempotency_conflict', error: new IdempotencyConflictError() },
+        ])('should return $status when the use case throws $error.name', async ({ status, code, error }) => {
             execute.mockRejectedValueOnce(error)
 
             const response = await sendRequest({ emails: ['hello@example.com'] })
 
-            expect(response.status).toBe(code)
-            await expect(response.json()).resolves.toEqual({ error: error.message })
+            expect(response.status).toBe(status)
+            await expect(response.json()).resolves.toEqual({ code })
         })
     })
 })
