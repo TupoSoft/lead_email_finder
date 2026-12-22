@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
-import { requireVerifiedUser } from '@/auth'
 import { createServices } from '@/bootstrap/container'
 import type { WorkerEnvironment } from '@/environment'
+import { requireVerifiedUser } from '@/adapters/inbound/http/middleware/require-verified-user.ts'
 
 export const billingRoutes = new Hono<WorkerEnvironment>().get('/summary', requireVerifiedUser, async context => {
     const { creditAccounts } = createServices(context.env)
